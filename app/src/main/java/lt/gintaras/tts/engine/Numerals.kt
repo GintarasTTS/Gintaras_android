@@ -58,7 +58,7 @@ internal object Numerals {
                 if (sc == null) {
                     out.add(ONES[u]!!)
                 } else if (u == 1) {
-                    out.add(sc.oneFull)   // audio says 'vienas tūkstantis' even for a lone 1 (DLL 2026-12-18)
+                    out.add(if (t == 0 && h == 0) sc.oneBare else sc.oneFull)   // bare form by choice (see numerals.py)
                 } else {
                     out.add(sc.few[u]!!)
                 }
