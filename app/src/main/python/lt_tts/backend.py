@@ -210,12 +210,17 @@ class Plan:
         self.se8_ramp = any(f.get('release') for f in frames)
 
 
-def synthesize(plan, rate=None, pitch=None, _frame_rpos=None):
+ARM_LAG = 100                                # causal se8 arm: release = rpos + ARM_LAG at the arm frame (the
+                                             # value is immaterial -- the s_f0 chase is always the binding test)
+_TRACE = None                                # DEBUG ONLY (not ported): per-frame (k,key,e4,f8,s94,se8,rpos,a5)
+
+def synthesize(plan, rate=None, pitch=None, _frame_rpos=None, _render=True):
     """Render a Plan to the final int16 PCM, purely via the ported laws.
     rate/pitch are host 0..100 knobs (None = engine-natural, bit-exact). rate scales the e4 duration clock
     (faithful port of the hlas 2*Dbase/rate_period law); pitch scales the F0 epoch period (the DLL leaves
     pitch unwired -- this is the fresh implementation noted in memory/pitch-rate-control.md)."""
     frames = plan.frames
+    plan_tail = getattr(plan, 'tail_silence', None) or [256, 256, 149]
     # rate=None => use the capture's own a1 (natural=150 => bit-exact; a FAST capture carries its THR<150 =>
     # renders fast bit-exact). An explicit host rate (0..100) overrides via rate_thr (50=neutral).
     thr = getattr(plan, 'cap_thr', THR) if rate is None else rate_thr(rate)
@@ -226,7 +231,9 @@ def synthesize(plan, rate=None, pitch=None, _frame_rpos=None):
     # dantis/naktis/rankos/liaudis (long-stressed-vowel + combo words) 1 sample short -> ~71%. So the lag is
     # gated OFF when neutral (matches the proven research gen_synth + the engine wav bit-for-bit), ON when
     # rate/pitch is set (the rework's E5C5-refetch model that the @450wpm/@90Hz validations needed).
-    _lag = (rate is not None) or (pitch is not None)
+    # (DLL-measured 2026-12-18) the lag follows the VALUES, not whether a knob was passed: rate 0 (= 100 wpm, a1 150)
+    # and pitch 0 (= 75 Hz, P_DC 294) ARE the neutral sentinels, and the engine renders them lag-free.
+    _lag = (thr != THR)
     # release_rpos: arm the se8 fall at an EXACT output sample (the engine's true arm = cumulative output of
     # the chars before arm_char, recovered from the per-grain char hook). Overrides the per-frame 'release'
     # flag. None => frame-based arm / captured contour (the bit-exact demo path is unaffected => 14/14 held).
@@ -279,23 +286,43 @@ def synthesize(plan, rate=None, pitch=None, _frame_rpos=None):
         base = fr.get('se8_base', SE8_BASE)
         if ramp and fr.get('word_start'):
             se8 = 0; s_f0 = rpos; release = None     # fresh per-word se8 ramp
-            e4 = 0; f8 = 0                           # fresh epoch CLOCK per word (else e4 grows across the phrase
-                                                     # and the gate under-places epochs in later words -- each
-                                                     # word's epoch placement must be independent, as standalone)
+            # (the epoch CLOCK e4/f8 is NOT reset: the engine carries it across words -- DLL E410 log
+            #  2026-12-18: labas|rytas places 29 epochs in rytas's first vowel, 2 more than rytas alone)
             if arm_list is not None:
                 arm_i += 1                           # point at this word's arm sample
         if arm_list is not None:
             # arm the fall at the EXACT per-word output sample (arm_list[arm_i]); the burst then checks the
             # sample-precise rpos>=release each epoch (same as the single-word release_rpos path).
-            if release is None and arm_i < len(arm_list) and arm_list[arm_i] is not None \
-                    and rpos >= arm_list[arm_i]:
+            # The arm is set as soon as the word starts (not when a FRAME starts past it): _se8_burst already
+            # tests rpos >= release per epoch, so a mid-frame arm fires mid-frame exactly like the single-word
+            # release_rpos. Waiting for a frame boundary delayed the fall (DLL grain log 2026-12-18:
+            # labas|rytas word 1 was 274 274 275.. instead of 274 276 278..).
+            if release is None and arm_i < len(arm_list) and arm_list[arm_i] is not None:
                 release = arm_list[arm_i]
+        elif fr.get('arm_here') and release is None:
+            ramp = True
+            release = rpos + ARM_LAG         # causal arm at the arm char's first frame (DLL per-char loop)
         elif ramp and release is None and fr.get('release'):
             release = rpos                   # arm the post-stress fall at this node's cumulative position
         if prev_silence and not fr.get('silence'):
             flush_idx.add(len(grains))       # first grain after an inter-word gap = start of a fresh ring block
         prev_silence = bool(fr.get('silence'))
         if fr['pause']:
+            if _TRACE is not None:
+                _TRACE.append((k, fr.get('key') or 'PAUSE', e4, f8, s94, se8, rpos, -1))
+            if fr.get('wgap'):
+                # WORD GAP (DLL grain/E410 log 2026-12-18): the engine emits the previous word's trailing silence
+                # as bare zero grains -- NO E410/fda0 call, so no s94 IIR step and no se8 burst -- split like the
+                # utterance tail ([256, 256, 149] at the natural rate).
+                n_gap = len(fr['pcm'])
+                parts = list(plan_tail) if (rate is None and sum(plan_tail) == n_gap) else [n_gap]
+                for n_ in parts:
+                    grains.append([0] * n_)
+                prev = 0
+                rpos += n_gap
+                if _frame_rpos is not None:
+                    _frame_rpos.append(sum(len(x) for x in grains))
+                continue
             g = list(fr['pcm'])
             grains.append(g)
             prev = g[-1]
@@ -313,6 +340,8 @@ def synthesize(plan, rate=None, pitch=None, _frame_rpos=None):
             continue
         if fr.get('reseed'):                 # engine carries smoothed pitch across pauses; Plan seeds it
             s94 = fr['s94']
+        if _TRACE is not None:
+            _TRACE.append((k, fr.get('key'), e4, f8, s94, se8, rpos, fr.get('a5', 0)))
         s90 = fr['s90']
         # E960 src2 = the engine's CAPTURED n2 node (the M marker's 2nd node). sub_1000E960 cross-fades the
         # frame's epochs toward n2 ONLY when n2 != 0 (`test ebp,ebp; je no_blend` @0x1000E9FB); an EMPTY n2 (a
@@ -359,18 +388,25 @@ def synthesize(plan, rate=None, pitch=None, _frame_rpos=None):
           cnt = 0
           for _ in range(fr.get('a5', 0) + 1):
             e4 += BASE_P
-            if _trunc((f8 + per) * 100, e4) > thr:
+            if _trunc((f8 + per) * 100, e4) > thr:   # pass gate with the (possibly stale) gate period
                 continue                         # no epoch this pass (e4 keeps growing)
             first = True
+            eper = pper(s94l)                    # a pass EMITS a fresh fetch ...
             while cnt < 12:
-                pers.append(per)
+                pers.append(eper)
                 s90e = ((se8 >> 3) - base) if ramp else s90   # s90 from se8 BEFORE this epoch's burst
-                f8 += per
-                rpos += per
+                f8 += eper
+                rpos += eper
                 cnt += 1
-                cand = _trunc((f8 + per) * 100, e4)   # continue-gate with the JUST-EMITTED period
+                cand = _trunc((f8 + per) * 100, e4)   # ... but GATES with the period variable `per`
                 if ramp:
                     _se8_burst()             # this epoch's fda0 se8 burst (s_f0 chases the advanced s_e0)
+                if not (cand < thr):
+                    # (DLL E410 log 2026-12-18) a failing continue-gate leaves the loop after the epoch's fda0
+                    # IIR but BEFORE the refetch, so `per` stays stale into the next pass's gates (turime @102 Hz:
+                    # 212 213 | 214 215 in one a5=1 frame, the 3rd epoch's gate still seeing 213).
+                    s94l = _iir(s94l, s90e)
+                    break
                 if first or not _lag:        # pass-initial epoch (or the NEUTRAL bit-exact path): refetch AFTER
                     s94l = _iir(s94l, s90e)  # its fda0 (E595->E5A0) -> post-IIR period (no lag)
                     per = pper(s94l)
@@ -379,8 +415,7 @@ def synthesize(plan, rate=None, pitch=None, _frame_rpos=None):
                     nper = pper(s94l)        # epoch's fda0 -> period lags one IIR step (engine emits P0,P1,P1,P2)
                     s94l = _iir(s94l, s90e)
                     per = nper
-                if not (cand < thr):
-                    break
+                eper = per
         total = len(pers)
         for i, tgt in enumerate(pers):
             if total > 1 and nxt is not None:
@@ -405,6 +440,8 @@ def synthesize(plan, rate=None, pitch=None, _frame_rpos=None):
         tot = 22050 * (thr // 5) // 1000
         if tot > 0:
             grains.append([0] * tot)
+    if not _render:                          # planner pass: only _frame_rpos is wanted
+        return []
     return H.render_from_grains(grains, flush_idx=flush_idx)
 
 

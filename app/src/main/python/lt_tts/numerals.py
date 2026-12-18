@@ -30,7 +30,10 @@ def _group_words(h, t, u, b):
             if not sc:                                   # units group (b==0): plain count word
                 out.append(ONES[u])
             elif u == 1:
-                out.append(sc["one_bare"] if (t == 0 and h == 0) else sc["one_full"])
+                # The engine's AUDIO says 'vienas tūkstantis' / 'vienas milijonas' even for a lone 1 (1000, 1990,
+                # 1000000 -- DLL-PCM verified 2026-12-18), although transcr_cli's PradApdZod prints a bare
+                # 'tūkstantis'. The voice is what is heard, so follow the audio.
+                out.append(sc["one_full"])
             else:
                 out.append(sc["few"][u])
         elif sc and (h > 0 or t >= 2):                   # units 0 but group non-zero -> genitive scale word

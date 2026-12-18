@@ -58,6 +58,7 @@ internal object Backend {
     private const val SE8_SD2 = 20
     private const val SE8_HI  = 160
     private const val SE8_BASE = 20
+    const val ARM_LAG = 100                 // causal se8 arm offset (immaterial: the s_f0 chase binds)
 
     // ---- Plan ---------------------------------------------------------------------------
 
@@ -74,6 +75,8 @@ internal object Backend {
         val wordStart: Boolean = false,
         val se8Base: Int = SE8_BASE,
         val silence: Boolean = false,   // inter-word gap (ring-flush marker; the phase2 builder never sets it)
+        val wgap: Boolean = false,      // inter-word gap: bare zero grains, no fda0 call (2026-12-18)
+        val armHere: Boolean = false,   // causal se8 arm at this frame (2026-12-18)
         val pi: Int? = null,
         val key: String? = null,
     )
@@ -88,7 +91,7 @@ internal object Backend {
     // ---- synthesize ---------------------------------------------------------------------
 
     fun synthesize(plan: Plan, rate: Int? = null, pitch: Int? = null,
-                   frameRpos: MutableList<Int>? = null): IntArray {
+                   frameRpos: MutableList<Int>? = null, render: Boolean = true): IntArray {
         val frames = plan.frames
         val thr = if (rate == null) (plan.capThr ?: THR) else rateThr(rate)
         val pdc = pitchPdc(pitch)
@@ -96,11 +99,12 @@ internal object Backend {
         // -- but ONLY the SHIFTED rate/pitch path needs it. At the NEUTRAL (bit-exact) sentinel there is NO lag
         // (a long-vowel rising contour climbs 286,287,288 not 286,286,288); the lag made dantis/naktis/rankos/
         // liaudis 1 sample short (~71%). Gate it OFF when neutral, ON when rate/pitch is set.
-        val lag = rate != null || pitch != null
+        // (DLL-measured 2026-12-18) the lag follows the RATE value only: rate 0 / pitch-only shifts are lag-free.
+        val lag = thr != THR
         val releaseRposInit = plan.releaseRpos
         val armList = plan.releaseRposList
         var armI = 0
-        val ramp = plan.se8Ramp || releaseRposInit != null || armList != null
+        var ramp = plan.se8Ramp || releaseRposInit != null || armList != null
 
         var e4 = 0; var f8 = 0; var prev = 0; var rpos = 0
         var release: Int? = releaseRposInit
@@ -136,18 +140,29 @@ internal object Backend {
             val base = fr.se8Base
             if (ramp && fr.wordStart) {
                 se8 = 0; sf0 = rpos; release = null
-                e4 = 0; f8 = 0                  // fresh per-word epoch clock (phrase declination)
+                // the epoch clock e4/f8 is NOT reset: the engine carries it across words (2026-12-18)
                 if (armList != null) armI++
             }
             if (armList != null) {
                 val arm = if (armI < armList.size) armList[armI] else null
-                if (release == null && arm != null && rpos >= arm) release = arm
+                if (release == null && arm != null) release = arm   // armed at word start; burst tests rpos
+            } else if (fr.armHere && release == null) {
+                ramp = true; release = rpos + ARM_LAG          // causal arm (2026-12-18)
             } else if (ramp && release == null && fr.release) {
                 release = rpos
             }
             if (prevSilence && !fr.silence) flushIdx.add(grains.size)
             prevSilence = fr.silence
 
+            if (fr.pause && fr.wgap) {
+                // WORD GAP: bare zero grains split like the utterance tail -- NO fda0 call (2026-12-18)
+                val nGap = fr.pcm.size
+                if (rate == null && plan.tailSilence.sum() == nGap) for (n in plan.tailSilence) grains.add(IntArray(n))
+                else grains.add(IntArray(nGap))
+                grainTotal += nGap; prev = 0; rpos += nGap
+                frameRpos?.add(grainTotal)
+                continue
+            }
             if (fr.pause) {
                 grains.add(fr.pcm.copyOf())
                 grainTotal += fr.pcm.size
@@ -186,18 +201,20 @@ internal object Backend {
                 // after emitting an epoch sees the JUST-EMITTED period (pre-IIR refetch); the next epoch
                 // emits that same fetch (the period lags one IIR step: P0,P1,P1,P2,...); a pass whose
                 // first gate fails yields NO epoch (no force-one for voiced frames).
-                var per = pper(s94l)            // frame-initial fetch (s94 from the previous frame)
+                var per = pper(s94l)            // GATE period (stale across a failed continue-gate, 2026-12-18)
                 var cnt = 0
                 for (pass in 0..fr.a5) {
                     e4 += BASE_P
                     if (trunc((f8 + per) * 100, e4) > thr) continue   // no epoch this pass
                     var first = true
+                    var eper = pper(s94l)       // a pass EMITS a fresh fetch ...
                     while (cnt < 12) {
-                        pers.add(per)
+                        pers.add(eper)
                         val s90e = if (ramp) (se8 shr 3) - base else s90
-                        f8 += per; rpos += per; cnt++
-                        val cand = trunc((f8 + per) * 100, e4)        // gate with the just-emitted period
+                        f8 += eper; rpos += eper; cnt++
+                        val cand = trunc((f8 + per) * 100, e4)        // ... but gates with `per`
                         if (ramp) se8Burst()
+                        if (cand >= thr) { s94l = iir(s94l, s90e); break }   // IIR, no refetch
                         if (first || !lag) {    // pass-initial epoch (or NEUTRAL bit-exact path): refetch AFTER
                             s94l = iir(s94l, s90e)  // its fda0 -> post-IIR period (no lag)
                             per = pper(s94l)
@@ -207,7 +224,7 @@ internal object Backend {
                             s94l = iir(s94l, s90e)
                             per = nper
                         }
-                        if (cand >= thr) break
+                        eper = per
                     }
                 }
             }
@@ -236,6 +253,7 @@ internal object Backend {
             val tot = 22050 * (thr / 5) / 1000
             if (tot > 0) grains.add(IntArray(tot))
         }
+        if (!render) return IntArray(0)          // planner pass: only frameRpos is wanted
         return Dsp.renderFromGrains(grains, flushIdx)
     }
 }

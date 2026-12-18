@@ -484,7 +484,21 @@ def build_plan_phase2(word, final=True, question=False, rate=None, pitch=None):
         for fr in frames:
             fr.pop('release', None)                  # release_rpos overrides the per-frame flag
         plan.se8_ramp = True
+        if True:   # CAUSAL arm (DLL arm log 2026-12-18): the backend arms when it REACHES the arm frame
+            k = _arm_frame_of(rr, fr_rpos)
+            if k is not None:
+                frames[k]['arm_here'] = True
+                plan.release_rpos = None
     return plan
+
+
+
+def _arm_frame_of(rr, fr_rpos):
+    """The frame whose START the arm sample rr was derived from (rr == fr_rpos[k-1] + _ARM_LAG), or None."""
+    for k in range(1, len(fr_rpos) + 1):
+        if fr_rpos[k - 1] + _ARM_LAG == rr:
+            return k
+    return None
 
 
 def _se8_word_base(wi):
@@ -540,25 +554,37 @@ def build_plan_phrase(text, question=False, rate=None, pitch=None):
         # engine word gap at EVERY word boundary (NOT part of any word span); edges[] retained for clarity
         if not last and gap_len > 0:
             allframes.append({'pcm': [0] * gap_len, 's90': 0, 's94': GAP_S94, 'pause': True,
-                              'silence': True, 'reseed': False, 'a5': 0, 'pi': None, 'key': '_wgap'})
+                              'silence': True, 'wgap': True, 'reseed': False, 'a5': 0, 'pi': None,
+                              'key': '_wgap'})
     plan = GS.Plan(allframes, alltail)
     plan.se8_ramp = True
     # EXACT per-word arm samples: a NO-ARM pass yields each frame's cumulative output IN-PHRASE (the arm offsets
     # account for the carried s94 + declination base, unlike the standalone release_rpos), then _gen_arm_rpos
     # maps each word's armc -> its arm output sample. This is the sample-exact multi-arm (vs the coarse per-frame
     # 'release' flag), matching the single-word bit-exact path's release_rpos precision (cont.50).
-    fr_rpos = []
-    GS.synthesize(plan, rate=rate, pitch=pitch, _frame_rpos=fr_rpos)   # in-phrase cumulative output per frame
-                                                          # AT THE TARGET RATE+PITCH (arm samples must live on
-                                                          # the actual epoch schedule)
+    # Word k's arm depends on the output position of its frames, which depends on the ARMS OF THE EARLIER WORDS
+    # (an armed fall changes the periods, hence the epoch count and length, of the words before it). So the arms
+    # are resolved IN ORDER: each pass renders with the arms found so far (later words unarmed) and reads word
+    # k's in-phrase frame positions. (DLL grain log 2026-12-18: labas|rytas -- the old single no-arm pass put
+    # rytas's arm 205 samples early, exactly the length its armed first word gained.)
     arm_list = []
-    for (start, end, w, wp) in word_spans:
+    for wk, (start, end, w, wp) in enumerate(word_spans):
         if question and (end == len(allframes)):
             arm_list.append(None)                     # final word: question rise (handled by its frames' s90)
             continue
+        fr_rpos = []
+        plan.release_rpos_list = arm_list + [None] * (len(word_spans) - len(arm_list))
+        GS.synthesize(plan, rate=rate, pitch=pitch, _frame_rpos=fr_rpos, _render=False)
         wf = allframes[start:end]
         wr = fr_rpos[start:end] if end <= len(fr_rpos) else None
         rr = None
+        if start == 0:
+            # (DLL grain-log verified 2026-12-18) the FIRST word of a phrase is rendered exactly as when spoken
+            # alone, so its arm is the standalone one: labas|rytas word 1 == labas.
+            srr = getattr(wp, 'release_rpos', None)
+            if srr is not None or (wr is not None and _gen_arm_rpos(w, wf, wr) is ARM_UNARMED):
+                arm_list.append(srr)
+                continue
         if wr is not None:
             rr = _gen_arm_rpos(w, wf, wr)             # absolute arm sample (wr is already absolute, in-phrase)
         if rr is ARM_UNARMED:                         # this word never arms (the phrase plan already ramps)
@@ -722,6 +748,8 @@ ARM_UNARMED = object()                               # _gen_arm_rpos: the fda0 c
                                                      # samples), while a plain no-arm plan does not.
 
 
+_ARM_LAG = 100
+
 def _gen_arm_rpos(word, frames, frame_rpos):
     """FULLY GENERATIVE se8-fall arm output sample (no capture): map the generative armc (engstr charpos) to the
     front-end phone owning it (pos2phone), then arm_out = cumulative OUTPUT of every frame BEFORE that phone's
@@ -764,7 +792,7 @@ def _gen_arm_rpos(word, frames, frame_rpos):
             while _s > 0 and frames[_s - 1].get('key') == frames[_af - 1].get('key'):
                 _s -= 1
             if _s > 0:
-                return frame_rpos[_s - 1] + 100
+                return frame_rpos[_s - 1] + _ARM_LAG
     # PRIE-PREFIX rising-`ie` EARLY arm (priežiūra/priežodis/priekaba/priemonė...): a `prie-`-prefixed word whose
     # PREFIX is stressed arms the se8 fall at the syllable-1 `-ie`/`-uo` offglide START (not the later default).
     # This is LEXICAL -- lt_accent marks the prefix `ie` stressed for ALL prie- words, but only SOME are
@@ -777,7 +805,7 @@ def _gen_arm_rpos(word, frames, frame_rpos):
         while _s > 0 and frames[_s - 1].get('key') == frames[_af - 1].get('key'):
             _s -= 1
         if _s > 0:
-            return frame_rpos[_s - 1] + 100
+            return frame_rpos[_s - 1] + _ARM_LAG
     vpos = [k for k in range(len(engstr)) if pos2phone[k] == ap and engstr[k] != 0x7c]
     elem_idx = vpos.index(armc) if armc in vpos else 0
     # plan-frame indices belonging to the arm phone, in order (a frame's pi is None for silence/closure)
@@ -806,7 +834,7 @@ def _gen_arm_rpos(word, frames, frame_rpos):
         arm_frame = blocks[min(elem_idx, len(blocks) - 1)]
     if arm_frame is None or arm_frame == 0:
         return None
-    return frame_rpos[arm_frame - 1] + 100           # SE8_SEC contour-chase lag (constant across all words)
+    return frame_rpos[arm_frame - 1] + _ARM_LAG      # SE8_SEC contour-chase lag (constant across all words)
 
 
 def _thread_n2(frames, poolset):

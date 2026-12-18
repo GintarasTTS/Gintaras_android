@@ -528,7 +528,7 @@ internal object PlanBuilder {
         val plan = Backend.Plan(framesList, tail)
         if (!armIsPause) plan.se8Ramp = false
         val frRpos = mutableListOf<Int>()
-        Backend.synthesize(plan, rate = rate, pitch = pitch, frameRpos = frRpos)
+        Backend.synthesize(plan, rate = rate, pitch = pitch, frameRpos = frRpos, render = false)
         val rr = genArmRpos(word, framesList, frRpos)
         if (rr == ARM_UNARMED) {
             // nothing arms the fall (the backend would arm at the per-frame flag), but the contour still runs
@@ -538,10 +538,18 @@ internal object PlanBuilder {
             return plan2
         }
         if (rr != null) {
-            val stripped = framesList.map { it.copy(release = false) }  // releaseRpos overrides the per-frame flag
+            var stripped = framesList.map { it.copy(release = false) }  // releaseRpos overrides the per-frame flag
+            // CAUSAL arm (DLL arm log 2026-12-18): flag the frame whose START the arm sample came from
+            // (rr == frRpos[k-1] + SE8_SEC_LAG); the backend arms when it REACHES that frame.
+            var armK: Int? = null
+            for (k in 1..frRpos.size) if (frRpos[k - 1] + SE8_SEC_LAG == rr) { armK = k; break }
+            if (armK != null && armK < stripped.size) {
+                val k = armK
+                stripped = stripped.mapIndexed { i, f -> if (i == k) f.copy(armHere = true) else f }
+            }
             val plan2 = Backend.Plan(stripped, tail)
             plan2.se8Ramp = true
-            plan2.releaseRpos = rr
+            plan2.releaseRpos = if (armK != null && armK < stripped.size) null else rr
             return plan2
         }
         return plan
@@ -591,23 +599,31 @@ internal object PlanBuilder {
             // engine word gap at EVERY word boundary (NOT part of any span); edges kept for clarity
             if (!last && gapLen > 0) {
                 allFrames.add(Backend.Frame(pcm = IntArray(gapLen), s90 = 0, s94 = gapS94, pause = true,
-                    reseed = false, a5 = 0, silence = true, pi = null, key = "_wgap"))
+                    reseed = false, a5 = 0, silence = true, wgap = true, pi = null, key = "_wgap"))
             }
         }
 
         val plan = Backend.Plan(allFrames.toList(), PHASE2_TAIL)
         plan.se8Ramp = true
 
-        // in-phrase no-arm pass to get absolute per-frame cumulative output positions AT THE TARGET
-        // RATE+PITCH (arm samples must live on the actual epoch schedule)
-        val frRpos = mutableListOf<Int>()
-        Backend.synthesize(plan, rate = rate, pitch = pitch, frameRpos = frRpos)
-
+        // Word k's arm depends on the in-phrase output position of its frames, which depends on the ARMS OF
+        // THE EARLIER WORDS, so the arms are resolved IN ORDER: each pass renders with the arms found so far
+        // (later words unarmed). (DLL grain log 2026-12-18; == planbuilder.build_plan_phrase)
         val armList = mutableListOf<Int?>()
         for ((start, end, w, wp) in wordSpans) {
             if (question && end == allFrames.size) { armList.add(null); continue }
+            val frRpos = mutableListOf<Int>()
+            plan.releaseRposList = armList + List(wordSpans.size - armList.size) { null }
+            Backend.synthesize(plan, rate = rate, pitch = pitch, frameRpos = frRpos, render = false)
             val wf = allFrames.subList(start, end).toList()
             val wr = if (end <= frRpos.size) frRpos.subList(start, end).toList() else null
+            if (start == 0) {
+                // the FIRST word of a phrase is rendered exactly as when spoken alone -> its standalone arm
+                val srr0 = wp.releaseRpos
+                if (srr0 != null || (wr != null && genArmRpos(w, wf, wr) == ARM_UNARMED)) {
+                    armList.add(srr0); continue
+                }
+            }
             var rr: Int? = null
             if (wr != null) rr = genArmRpos(w, wf, wr)
             if (rr == ARM_UNARMED) { armList.add(null); continue }   // this word never arms (phrase already ramps)
