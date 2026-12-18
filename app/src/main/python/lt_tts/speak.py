@@ -82,12 +82,13 @@ def synth_text_stream(text, rate=None, pitch=None, capital_pitch=True,
             # (capital_pitch only gates whether spelling is discrete). Normal prose (any non-spelled token)
             # falls through to the continuous phrase path.
             if capital_pitch and toks and all(_is_letter_token(t) for t in toks):
-                for t in toks:
+                for ti, t in enumerate(toks):
                     lp = pitch
                     try:
                         out += list(GS.synthesize(PF.build_plan_phase2(t, rate=rate, pitch=lp),
                                                   rate=rate, pitch=lp))
-                        out += _sil(_SPELL_GAP * pf)
+                        if ti < len(toks) - 1:            # gap BETWEEN letters only: a lone letter/word
+                            out += _sil(_SPELL_GAP * pf)  # ('o', 'į') ends like the DLL (2026-12-18)
                     except Exception:
                         pass
             else:

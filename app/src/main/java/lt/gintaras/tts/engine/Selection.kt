@@ -367,7 +367,9 @@ internal object Selection {
                 when {
                     wiFalling -> {
                         val gl = glideUnit(p[0].toString(), p[1].toString(), stresses[i], units)
-                        val ivk = if (p[1] in listOf('u','w',U_OG[0])) null else initVowel(p[0].toString(), units)
+                        // after another vowel (hiatus) the complete `aj` plays alone (-gu|aj), DLL-measured 2026-12-18
+                        val ivk = if (p[1] in listOf('u','w',U_OG[0]) || (prev != null && isVowel(prev))) null
+                                  else initVowel(p[0].toString(), units)
                         val nd = onsetLen(gl, f0, units)
                         if (ivk != null) emit(TilingElem("body", ivk,
                             grainTarget(ivk, units, isLongV(p[0].toString(), ivk), dur * K_DUR - nd),
@@ -473,7 +475,10 @@ internal object Selection {
                                 // not lu- + u|j (engine Lookup-verified). Only l/t have combos (lo|--/lu|--/
                                 // ti|--), so the soft-r words vyriui/kurjeriui keep `ru-` and are untouched.
                                 if (softC && scombo in units) on = scombo
-                                chain.add(gl); dipkeys.add(gl)
+                                // consonant-specific glide when recorded (daugiau da-|-dau), DLL-measured 2026-12-18
+                                val cgl = "-" + cs(c) + gl
+                                val g2 = if (!softC && cgl in units) cgl else gl
+                                chain.add(g2); dipkeys.add(g2)
                             }
                         }
                         diphCombo != null -> { chain.add(diphCombo); pbod = diphCombo }
@@ -496,7 +501,9 @@ internal object Selection {
                             if (softPipe != null) {
                                 chain.add(softPipe); pbod = softPipe
                             } else {
-                                val (dion, dbod) = diphUnits(v, units)
+                                val (dion0, dbod) = diphUnits(v, units)
+                                // consonant-specific onset when recorded (puodas pu-|-puo-|-uo), DLL-measured 2026-12-18
+                                val dion = if (dion0 != null && ("-" + cs(c) + dion0) in units) "-" + cs(c) + dion0 else dion0
                                 if (dion != null) { chain.add(dion); dipkeys.add(dion) }
                                 if (dbod != null) { chain.add(dbod); pbod = dbod }
                             }
@@ -510,7 +517,10 @@ internal object Selection {
                             val softLongU = v == U_OG && palatals != null && palatals[i]
                             val prevSoft = palatals?.getOrNull(i) ?: true
                             val up = if (comboUu) false else (usePipe(phones, i + 1, v, prevSoft) || softLongU)
-                            val bod = bodyUnit(c, v, up, units)
+                            var bod = bodyUnit(c, v, up, units)
+                            // short e before an intervocalic j glides into it: `ei-` body (beje be-|ei-|je-), 2026-12-18
+                            if (v == "e" && !up && i + 3 < n && phones[i + 2] == "j" && isVowel(phones[i + 3])
+                                && "ei-" in units) bod = "ei-"
                             if (bod != null) { chain.add(bod); pbod = bod }
                         }
                     }
@@ -550,11 +560,17 @@ internal object Selection {
                     // n-coda after mid-front e/ę is STANDALONE before ANY consonant + word-final (vandens/žentas/
                     // šiandien/kentėti); after back a/ą/u/i it KEEPS the -Vn coda (dantis/rankos/bankas -an/-ąn).
                     // Positive on pv == e/ę, independent of the next consonant (engine-Lookup verified 2026-06-20).
-                    val nFront = c in "nN" && (pv == "e" || pv == "ę")
+                    val cSonor = c.length == 1 && c[0] in SONOR
+                    // (DLL-measured 2026-12-18) after the DIPHTHONGS ie/ei/ui any sonorant coda is STANDALONE;
+                    // after a MONOPHTHONG it is standalone when the vowel's ONSET consonant is palatalized
+                    // (softSon: tėmta, jums, geltonas, dirbo) and keeps the -Vc coda after a hard onset.
+                    val nFront = cSonor && (pv == "e" || pv == "ę" || pv == "i") && prev != null && prev.length == 2
+                    val softSon = cSonor && prev != null && prev.length == 1 && i >= 2 && phones[i - 2] != "_" &&
+                            !isVowel(phones[i - 2]) && palatals != null && palatals[i - 2]
                     // r-coda after mid-front e/ę is STANDALONE before ANY consonant + word-final (gerti/verkti/
                     // verslas/mergaitė); after back a/ą/o/u it KEEPS the -Vr coda (vartai/darbas/turtas/sportas).
                     // i has no -ir unit so it falls back standalone on its own. Positive on e/ę, like nFront.
-                    val rFront = c in "rR" && (pv == "e" || pv == "ę")
+                    val rFront = false   // folded into nFront + softSon (2026-12-18)
                     val nxtSoft = palatals?.getOrNull(i + 1) ?: false
                     val lPipe = c in "lL" && "l|" in units && nxt != null && nxt != "" &&
                             nxt != "_" && !isVowel(nxt) && nxtSoft
@@ -562,10 +578,11 @@ internal object Selection {
                         emit(TilingElem("dip", "l|", (dur * K_DUR).takeIf { it >= 0 }, true, true, f0))
                         tag(i); i++; prevPipe = true; continue
                     }
-                    val codaCands = if (prev != null && isVowel(prev) && !prevPipe && !nxtUnburst && !nFront && !rFront) {
+                    val codaCands = if (prev != null && isVowel(prev) && !prevPipe && !nxtUnburst && !nFront && !rFront && !softSon) {
                         val cl = mutableListOf("-$pv$c")
                         if (pv.isNotEmpty() && pv[0] in LONG2SHORT) cl.add("-${LONG2SHORT[pv[0]]}$c")
-                        if (pv == "u") {
+                        // long ū rounds like u (būk -ok, galbūt -ot); o + obstruent w/o -oc -> -ac (problema -ab)
+                        if (pv == "u" || pv == U_OG || (pv == "o" && !cSonor)) {
                             cl.add("-o$c")
                             // u rounds to `o` before most obstruents, but where the voice recorded NO `-oc` it
                             // falls back to the `-ac` a-form: `d` has ONLY `-ad` (no -od), so u/au + d -> `-ad`

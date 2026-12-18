@@ -500,7 +500,10 @@ def build_tiling(phones, durs, f0s, stresses, units, meta=None, palatals=None):
                 # old `init_vowel('a')` 4470 was spurious). Ogonek-head 'ąu'/'ąj' never reach here (they
                 # take the elif-diph_units branch, p[0] in LONGV), and stay correct (auksas/aitvaras).
                 gl = glide_unit(p[0], p[1], stresses[i], units)
-                ivk = None if p[1] in ("u", "w", U_OG) else init_vowel(p[0], units)
+                # after another vowel (hiatus, not word-initial) the engine plays the complete `aj` alone,
+                # like the u-offglide case (DLL-measured 2026-12-18: -gu|aj, -lu|aj -- no bare `a`).
+                ivk = (None if (p[1] in ("u", "w", U_OG) or (prev is not None and is_vowel(prev)))
+                       else init_vowel(p[0], units))
                 nd = _onset_len(gl, f0, units) if gl else 0.0
                 if ivk: elems.append(("body", ivk, _grain_target(ivk, units, _is_long_v(p[0], ivk),
                                       dur * K_DUR - nd), True, True, f0))
@@ -624,6 +627,11 @@ def build_tiling(phones, durs, f0s, stresses, units, meta=None, palatals=None):
                         # words vyriui/kurjeriui keep `ru-` and are untouched.
                         if soft_c and scombo in units:
                             on = scombo
+                        # a recorded CONSONANT-SPECIFIC glide replaces the generic one (daugiau/dauba da-|-dau,
+                        # not da-|au -- DLL-measured 2026-12-18; only `-dau` exists).
+                        cgl = "-" + _cs(c) + gl
+                        if not soft_c and cgl in units:
+                            gl = cgl
                         chain.append(gl); dipkeys.add(gl)
                 elif diph_combo:
                     chain.append(diph_combo); pbod = diph_combo   # the Cuo|/Cie| combined body (no onset)
@@ -657,6 +665,10 @@ def build_tiling(phones, durs, f0s, stresses, units, meta=None, palatals=None):
                     else:
                         # RISING diphthong (uo/ie) or long-ą+u (saule): recorded onset+body pair.
                         dion, dbod = diph_units(v, units)
+                        # a recorded CONSONANT-SPECIFIC onset replaces the generic one (puodas/puošia
+                        # pu-|-puo-|-uo, not pu-|uo-|-uo -- DLL-measured 2026-12-18; only `-puo-` exists).
+                        if dion and ("-" + _cs(c) + dion) in units:
+                            dion = "-" + _cs(c) + dion
                         if dion: chain.append(dion); dipkeys.add(dion)
                         if dbod: chain.append(dbod); pbod = dbod
                 else:
@@ -673,6 +685,12 @@ def build_tiling(phones, durs, f0s, stresses, units, meta=None, palatals=None):
                     # the combo); i (ti|--) and o (lo|--) keep their i|/o| pipe body. (engine-Lookup verified.)
                     use_pipe = False if combo_uu else (_use_pipe(phones, i + 1, v, prev_soft) or soft_longU)
                     bod = body_unit(c, v, use_pipe, units)
+                    # short `e` before an INTERVOCALIC `j` glides into it: the engine plays the recorded `ei-`
+                    # (e->j) as the body instead of the steady `-Ce` (beje be-|ei-|je-, devyniaiams ne-|ei-|je-).
+                    # DLL-measured 2026-12-18.
+                    if (v == "e" and not use_pipe and i + 3 < n and phones[i + 2] == "j"
+                            and is_vowel(phones[i + 3]) and "ei-" in units):
+                        bod = "ei-"
                     if bod: chain.append(bod); pbod = bod
                 # A `Cv|--` combo (combo_uu) leaves the body as the DASHED -lu, but the COMBO already
                 # closed the soft syllable, so a following coda is STANDALONE just like after a pipe
@@ -732,7 +750,7 @@ def build_tiling(phones, durs, f0s, stresses, units, meta=None, palatals=None):
                 # independent of the next consonant. (Engine-Lookup verified, audit 2026-06-20. This both adds the
                 # non-k cases -- the old rule only fired before `k` so e-n-t/e-n-s wrongly took `-en` -- AND fixes
                 # the old rule's OVER-firing for u-n-k: bunkeris/kunkuliuoti must be `-un`, not standalone.)
-                n_front = (c in "nN" and pv in ("e", "ę"))
+                n_front = (c in SONOR and pv in ("e", "ę", "i") and prev is not None and len(prev) == 2)   # ie/ei/ui + l/m/n/r
                 # `r` before a stop/nasal: STANDALONE after the FRONT vowel `e` (gerti/vertas e-r-t, verkti
                 # e-r-k, internetas e-r-n -> `r`) and after `i` (and the long front vowels) before `t`
                 # (virti/spirti i-r-t); but the `-Vr` CODA after a BACK vowel a/ą/u (vartai -ar, kartis -ąr,
@@ -745,7 +763,15 @@ def build_tiling(phones, durs, f0s, stresses, units, meta=None, palatals=None):
                 # no special-case needed. So the gate is POSITIVE on pv == e/ę, like n_front. (Engine-Lookup
                 # verified, audit 2026-06-20. The old rule wrongly made o-r-t/i-r-t standalone -- sportas/tortas
                 # need `-or` -- and missed e-r-{g,l,s,b} which the engine renders standalone.)
-                r_front = (c in "rR" and pv in ("e", "ę"))
+                r_front = False   # folded into n_front (ie) + soft_son (monophthongs), DLL-measured 2026-12-18
+                # SOFT-ONSET sonorant coda (DLL-measured 2026-12-18 over ~2,700 words, _re_coverage/): a coda
+                # l/m/n/r after a MONOPHTHONG whose ONSET consonant is PALATALIZED is played STANDALONE, whatever
+                # the vowel (tėmta t'-ė-m, jums j'-u-m, lygiom g'-o-m, geltonas g'-e-l, dirbo d'-i-r -> bare);
+                # after a HARD onset the `-Vc` coda stays (mums m-u-m, kur, galva, and `e` after a plain j:
+                # devyniaiams j-e-m -> `-em`). A bare (onset-less) vowel keeps the coda (ir, ilgas).
+                soft_son = (c in SONOR and prev is not None and len(prev) == 1 and i >= 2
+                            and phones[i - 2] != "_" and not is_vowel(phones[i - 2])
+                            and palatals is not None and bool(palatals[i - 2]))
                 # A syllable-final `l` before a SOFT (palatalized) consonant uses the recorded `l|` pipe (the
                 # long soft-l): kalbėti l-b'(ė) / valgyti l-g'(y) / vilnius l-n'(iu) -> `l|`. Before a HARD
                 # consonant the engine keeps the `-Vl` coda (kalba l-b(a) -> `-al`). Only `l|` is recorded (no
@@ -760,7 +786,7 @@ def build_tiling(phones, durs, f0s, stresses, units, meta=None, palatals=None):
                     _tag(i); i += 1; prev = "l"; prev_pipe = True; continue
                 coda_cands = []
                 if prev and is_vowel(prev) and not prev_pipe and not nxt_unburst and not n_front \
-                        and not r_front:
+                        and not r_front and not soft_son:
                     # try `-Vc` for the exact vowel, then its SHORT form (gatvė à-coda -> the voice only recorded
                     # the plain `-at`, not `-àt`), then `-oc` for a coda-u (puikus -os, auksas -ok), then the
                     # GENERIC `-ac` for an OBSTRUENT coda after a BARE vowel body (engine-verified grid
@@ -772,7 +798,9 @@ def build_tiling(phones, durs, f0s, stresses, units, meta=None, palatals=None):
                     coda_cands = ["-" + pv + c]
                     if pv in LONG2SHORT:
                         coda_cands.append("-" + LONG2SHORT[pv] + c)
-                    if pv == "u":
+                    if pv in ("u", "ų") or (pv == "o" and c not in SONOR):
+                        # long ū rounds like short u (būk -ok, galbūt -ot); an obstruent after `o` with no
+                        # `-oc` recorded backs off to `-ac` (problema o-b -> -ab). DLL-measured 2026-12-18.
                         coda_cands.append("-o" + c)
                         # u rounds to `o` before most obstruents (auksas -ok, kaupti -op), but where the voice
                         # recorded NO `-oc` it falls back to the `-ac` a-form: the `d` coda has ONLY `-ad`

@@ -84,7 +84,7 @@ internal object Speak {
                 if (capitalPitch && toks.isNotEmpty() && toks.all { isLetterToken(it) }) {
                     // spell mode: render each letter discretely. Case is NOT pitch-distinguished -- the screen
                     // reader has its own capital-letter setting, so a capital renders at the SAME pitch.
-                    for (t in toks) {
+                    for ((ti, t) in toks.withIndex()) {
                         val lp = pitch
                         try {
                             val pcm = Backend.synthesize(
@@ -92,7 +92,8 @@ internal object Speak {
                                 rate = rate, pitch = lp
                             )
                             body.addAll(pcm.toList())
-                            body.addAll(sil(SPELL_GAP * pf).toList())
+                            // gap BETWEEN letters only: a lone letter ('o', 'į') ends like the DLL (2026-12-18)
+                            if (ti < toks.size - 1) body.addAll(sil(SPELL_GAP * pf).toList())
                         } catch (_: Exception) {}
                     }
                 } else {
