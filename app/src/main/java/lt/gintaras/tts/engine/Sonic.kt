@@ -187,12 +187,17 @@ internal object Sonic {
             var worstPeriod = 255
             var minDiff = 1L
             var maxDiff = 0L
+            // Hot loop (~85 % of a boosted render): read the buffer through a local and use abs() -- same sum
+            // (|s - p| as before, accumulated in a Long), so the result stays identical to sonic.c.
+            val buf = inp
             for (period in minP..maxP) {
                 var diff = 0L
-                for (i in 0 until period) {
-                    val s = inp[pos + i]
-                    val p = inp[pos + period + i]
-                    diff += if (s >= p) (s - p) else (p - s)
+                var a = pos
+                var b = pos + period
+                val end = pos + period
+                while (a < end) {
+                    diff += kotlin.math.abs(buf[a] - buf[b])
+                    a++; b++
                 }
                 if (bestPeriod == 0 || diff * bestPeriod < minDiff * period) {
                     minDiff = diff

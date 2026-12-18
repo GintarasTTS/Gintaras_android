@@ -43,7 +43,27 @@ private data class AccentTables(
     val prefixes: List<Pair<String?, List<Int>>>,
     val stems:    List<Triple<String?, List<Pair<String?, IntArray>>, IntArray>>,
     val cc:       Map<String, Set<Char>>
-)
+) {
+    /** Stem indices grouped by the stem's first char, each list in ASCENDING index order. A stem matches a
+     *  candidate only if `candidate.startsWith(stem)`, so only stems starting with the candidate's first char
+     *  (plus empty stems, which match anything) can hit. Scanning this subset in index order yields exactly the
+     *  matches of the full scan, in the same order. Null stems never match and are left out. */
+    val stemsByFirst: Map<Char, IntArray> by lazy {
+        val empty = ArrayList<Int>()
+        val by = HashMap<Char, ArrayList<Int>>()
+        for ((i, e) in stems.withIndex()) {
+            val st = e.first ?: continue
+            if (st.isEmpty()) empty.add(i) else by.getOrPut(st[0]) { ArrayList() }.add(i)
+        }
+        val out = HashMap<Char, IntArray>()
+        for ((c, lst) in by) out[c] = (lst + empty).sorted().toIntArray()
+        out
+    }
+    /** Indices of empty stems (match any candidate, incl. one whose first char has no bucket). */
+    val emptyStems: IntArray by lazy {
+        stems.withIndex().filter { it.value.first == "" }.map { it.index }.toIntArray()
+    }
+}
 
 // Noun tables. main_lexicon's per-entry byte vector is IntArray (was List<Int>) to cut heap.
 private data class NounTables(
@@ -513,8 +533,9 @@ internal object Accent {
                 }
                 variants.add(Triple(0, cstem, aug))
                 for ((pidx, stem, augf) in variants) {
-                    for ((vidx, entry) in stems.withIndex()) {
-                        val (vstem, groups, vflag) = entry
+                    val cands = if (stem.isEmpty()) T.emptyStems else (T.stemsByFirst[stem[0]] ?: T.emptyStems)
+                    for (vidx in cands) {
+                        val (vstem, groups, vflag) = stems[vidx]
                         if (vstem == null || !stem.startsWith(vstem)) continue
                         val field = groups[g].first ?: ""
                         if (stem.substring(vstem.length) != field) continue

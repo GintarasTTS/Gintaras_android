@@ -32,6 +32,10 @@ class GintarasTtsService : TextToSpeechService() {
         val t = Thread {
             try {
                 lt.gintaras.tts.engine.Voice.load()
+                // Voice.load() alone leaves the lexicons, accent tables and the n2 pool set to the FIRST request
+                // (measured ~+250 ms on a desktop JVM, more on a phone). One throwaway synthesis loads them all
+                // here, and gives the JIT a head start, so the first TalkBack label is not the slow one.
+                engine.synthPcm("Labas rytas, mygtukas.")
                 Log.i(TAG, "Engine warm-up complete")
             } catch (e: Throwable) {
                 // Throwable (not just Exception): loading the lexicons/voice can throw
